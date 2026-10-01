@@ -37,7 +37,7 @@ CODEC_PRECISION = "bf16" if CODEC_DEVICE == "cuda" else "fp32"
 
 OUT_DIR = Path(os.environ.get("FLEXITALK_OUTPUT_DIR", "outputs"))
 VOICES_DIR = Path(os.environ.get("FLEXITALK_VOICES_DIR", "voices"))
-MAX_AUDIO_OUTPUTS = 20
+MAX_AUDIO_OUTPUTS = int(os.environ.get("FLEXITALK_MAX_AUDIO_OUTPUTS", 20))
 
 # チェックポイントパスをキャッシュ（毎回ダウンロードしない）
 _CHECKPOINT_PATH: str | None = None
@@ -150,7 +150,9 @@ def synthesize(
         cfg_scale_text=text_cfg_scale,
         cfg_scale_speaker=speaker_cfg_scale,
     )
-    result = runtime.synthesize(req)
+    def stdout_log(msg: str) -> None:
+        print(msg, flush=True)
+    result = runtime.synthesize(req, log_fn=stdout_log)
 
     audio_tensor: torch.Tensor = result.audio.cpu()
     sample_rate = int(result.sample_rate)
