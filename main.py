@@ -38,6 +38,7 @@ CODEC_PRECISION = "bf16" if CODEC_DEVICE == "cuda" else "fp32"
 OUT_DIR = Path(os.environ.get("FLEXITALK_OUTPUT_DIR", "outputs"))
 VOICES_DIR = Path(os.environ.get("FLEXITALK_VOICES_DIR", "voices"))
 MAX_AUDIO_OUTPUTS = int(os.environ.get("FLEXITALK_MAX_AUDIO_OUTPUTS", 20))
+AUDIO_BITRATE = int(os.environ.get("FLEXITALK_AUDIO_BITRATE", "192000"))
 
 # チェックポイントパスをキャッシュ（毎回ダウンロードしない）
 _CHECKPOINT_PATH: str | None = None
@@ -167,7 +168,7 @@ def synthesize(
 
     timestamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
     tmp_path = str(out_subdir / f"{timestamp}.{output_format}")
-    torchaudio.save(tmp_path, audio_tensor, sample_rate)
+    torchaudio.save(tmp_path, audio_tensor, sample_rate, compression=AUDIO_BITRATE)
 
     return tmp_path
 
