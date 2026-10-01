@@ -1,4 +1,4 @@
-﻿"""
+"""
 Irodori-TTS ベースモデルを使用した Gradio GUI
 """
 
@@ -27,8 +27,8 @@ from voice_files import (
 )
 
 # ── 設定 ──────────────────────────────────────────────
-HF_REPO_ID = "Aratako/Irodori-TTS-500M-v3"
-HF_FILENAME = "model.safetensors"
+HF_REPO_ID = os.environ.get("FLEXITALK_HF_REPO_ID", "Aratako/Irodori-TTS-v4-Large")
+HF_FILENAME = os.environ.get("FLEXITALK_HF_FILENAME", "model.safetensors")
 
 MODEL_DEVICE = default_runtime_device()
 CODEC_DEVICE = default_runtime_device()
@@ -70,6 +70,7 @@ def synthesize_text_lines(
     num_steps: int = 20,
     text_cfg_scale: float = 3.0,
     speaker_cfg_scale: float = 5.0,
+    caption: str = "",
     output_format: str = "ogg",
 ):
     """テキストを行ごとに分割して合成し、生成された音声ファイルのパスをリストに追加して返すジェネレーター
@@ -95,6 +96,7 @@ def synthesize_text_lines(
             num_steps,
             text_cfg_scale,
             speaker_cfg_scale,
+            caption,
             output_format,
         )
         audio_outputs.append(audio)
@@ -116,6 +118,7 @@ def synthesize(
     num_steps: int = 20,
     text_cfg_scale: float = 3.0,
     speaker_cfg_scale: float = 5.0,
+    caption: str = "",
     output_format: str = "ogg",
 ) -> str:
     """テキストとボイス名を受け取り、指定された形式の音声ファイルのパスを返す。
@@ -144,6 +147,7 @@ def synthesize(
 
     req = SamplingRequest(
         text=text.strip(),
+        caption=caption.strip() or None,
         ref_wav=ref_wav,
         no_ref=voice_name == NO_VOICE_OPTION,
         num_steps=num_steps,
@@ -205,6 +209,11 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 maximum=10.0,
                 value=3.0,
                 step=1/4,
+            )
+            caption_input = gr.Textbox(
+                label="Voice Design キャプション（任意）",
+                placeholder="例: 落ち着いた女性の声で、やわらかく自然に…",
+                lines=2,
             )
             speaker_cfg_scale_slider = gr.Slider(
                 label="Speaker CFG Scale",
@@ -268,6 +277,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             num_steps_slider,
             text_cfg_scale_slider,
             speaker_cfg_scale_slider,
+            caption_input,
             output_format_radio,
         ],
         outputs=[text_list, audio_outputs, last_audio_path],
@@ -286,6 +296,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             num_steps_slider,
             text_cfg_scale_slider,
             speaker_cfg_scale_slider,
+            caption_input,
             output_format_radio,
         ],
         outputs=[text_list, audio_outputs, last_audio_path],
