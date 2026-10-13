@@ -61,6 +61,15 @@ def _extract_non_empty_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
+def _parse_seed(seed: str | int | None) -> int | None:
+    if seed is None:
+        return None
+    try:
+        return int(str(seed).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def synthesize_text_lines(
     text_list: list[str],
     audio_outputs: list[str],
@@ -73,6 +82,7 @@ def synthesize_text_lines(
     speaker_cfg_scale: float = 5.0,
     caption: str = "",
     output_format: str = "ogg",
+    seed: str | int | None = None,
 ):
     """テキストを行ごとに分割して合成し、生成された音声ファイルのパスをリストに追加して返すジェネレーター
 
@@ -99,6 +109,7 @@ def synthesize_text_lines(
             speaker_cfg_scale,
             caption,
             output_format,
+            seed,
         )
         audio_outputs.append(audio)
         last_audio_path = audio
@@ -121,6 +132,7 @@ def synthesize(
     speaker_cfg_scale: float = 5.0,
     caption: str = "",
     output_format: str = "ogg",
+    seed: str | int | None = None,
 ) -> str:
     """テキストとボイス名を受け取り、指定された形式の音声ファイルのパスを返す。
 
@@ -154,6 +166,7 @@ def synthesize(
         num_steps=num_steps,
         cfg_scale_text=text_cfg_scale,
         cfg_scale_speaker=speaker_cfg_scale,
+        seed=_parse_seed(seed),
     )
     def stdout_log(msg: str) -> None:
         print(msg, flush=True)
@@ -223,6 +236,11 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 value=3.0,
                 step=1/4,
             )
+            seed_input = gr.Textbox(
+                label="Seed（任意）",
+                placeholder="空欄または整数以外はランダム",
+                lines=1,
+            )
             output_format_radio = gr.Radio(
                 label="出力形式",
                 choices=EXTENSION_CHOICES,
@@ -280,6 +298,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             speaker_cfg_scale_slider,
             caption_input,
             output_format_radio,
+            seed_input,
         ],
         outputs=[text_list, audio_outputs, last_audio_path],
     )
@@ -299,6 +318,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             speaker_cfg_scale_slider,
             caption_input,
             output_format_radio,
+            seed_input,
         ],
         outputs=[text_list, audio_outputs, last_audio_path],
     )
