@@ -82,6 +82,8 @@ def synthesize_text_lines(
     speaker_cfg_scale: float = 5.0,
     caption: str = "",
     output_format: str = "ogg",
+    autoplay_audio: str | None = "",
+    autoplay_text: str = "",
     seed: str | int | None = None,
 ):
     """テキストを行ごとに分割して合成し、生成された音声ファイルのパスをリストに追加して返すジェネレーター
@@ -96,7 +98,10 @@ def synthesize_text_lines(
     if len(lines) > MAX_AUDIO_OUTPUTS:
         raise gr.Error(f"最大 {MAX_AUDIO_OUTPUTS} 行までです。")
     text_list = list(text_list) + lines[:MAX_AUDIO_OUTPUTS]
-    yield [text_list, audio_outputs, last_audio_path]
+    # Clear the autoplay target before any history-only update can rerender audio.
+    autoplay_audio = None
+    autoplay_text = ""
+    yield [text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text]
 
     for i in range(min(len(lines), MAX_AUDIO_OUTPUTS)):
         if use_last_audio and last_audio_path:
@@ -113,7 +118,9 @@ def synthesize_text_lines(
         )
         audio_outputs.append(audio)
         last_audio_path = audio
-        yield [text_list, audio_outputs, last_audio_path]
+        autoplay_audio = audio
+        autoplay_text = lines[i]
+        yield [text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text]
 
 
 def _voice_list_dropdown() -> gr.Dropdown:
@@ -194,6 +201,10 @@ with gr.Blocks(title="FlexiTalk") as demo:
     audio_outputs = gr.State([])
     # 最後に合成した音声のパス
     last_audio_path = gr.State("")
+    # 新たに生成された音声だけを自動再生する対象
+    autoplay_audio = gr.State(None)
+    # 自動再生プレイヤーのラベルに表示するテキスト
+    autoplay_text = gr.State("")
     with gr.Row():
         with gr.Column(scale=1):
             text_input = gr.Textbox(
@@ -259,9 +270,16 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 )
         with gr.Column(scale=1):
 
-            @gr.render(inputs=[text_list, audio_outputs])
-            def render_audio_outputs(_text_list, audio_list) -> None:
-                with gr.Column():
+            @gr.render(inputs=[text_list, audio_outputs, autoplay_audio, autoplay_text])
+            def render_audio_outputs(_text_list, audio_list, autoplay_path, autoplay_label) -> None:
+                with gr.Column(key='audio-list'):
+                    gr.Audio(
+                        key='audio-autoplay',
+                        value=autoplay_path,
+                        label=autoplay_label,
+                        interactive=False,
+                        autoplay=True,
+                    )
                     for i, text in enumerate(_text_list):
                         audio = audio_list[i] if i < len(audio_list) else None
                         gr.Audio(
@@ -269,7 +287,6 @@ with gr.Blocks(title="FlexiTalk") as demo:
                             value=audio,
                             label=text,
                             interactive=False,
-                            autoplay=(audio is not None and audio == autoplay_path),
                         )
 
             erase_history_btn = gr.Button(
@@ -296,9 +313,11 @@ with gr.Blocks(title="FlexiTalk") as demo:
             speaker_cfg_scale_slider,
             caption_input,
             output_format_radio,
+            autoplay_audio,
+            autoplay_text,
             seed_input,
         ],
-        outputs=[text_list, audio_outputs, last_audio_path],
+        outputs=[text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text],
     )
 
     # Enter キーでも合成実行
@@ -316,16 +335,18 @@ with gr.Blocks(title="FlexiTalk") as demo:
             speaker_cfg_scale_slider,
             caption_input,
             output_format_radio,
+            autoplay_audio,
+            autoplay_text,
             seed_input,
         ],
-        outputs=[text_list, audio_outputs, last_audio_path],
+        outputs=[text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text],
     )
 
     # 履歴を消去ボタン
     erase_history_btn.click(
-        fn=lambda: ([], [], ""),
+        fn=lambda: ([], [], "", None, ""),
         inputs=[],
-        outputs=[text_list, audio_outputs, last_audio_path],
+        outputs=[text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text],
     )
 
 
