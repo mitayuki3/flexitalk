@@ -247,10 +247,9 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 value=3.0,
                 step=1/4,
             )
-            seed_input = gr.Textbox(
+            seed_input = gr.Number(
                 label="Seed（任意）",
                 placeholder="空欄または整数以外はランダム",
-                lines=1,
             )
             output_format_radio = gr.Radio(
                 label="出力形式",
@@ -269,29 +268,28 @@ with gr.Blocks(title="FlexiTalk") as demo:
                     f"- 精度: `{MODEL_PRECISION}`\n"
                 )
         with gr.Column(scale=1):
-
-            @gr.render(inputs=[text_list, audio_outputs, autoplay_audio, autoplay_text])
-            def render_audio_outputs(_text_list, audio_list, autoplay_path, autoplay_label) -> None:
-                with gr.Column(key='audio-list'):
-                    gr.Audio(
-                        key='audio-autoplay',
-                        value=autoplay_path,
-                        label=autoplay_label,
-                        interactive=False,
-                        autoplay=True,
-                    )
-                    for i, text in enumerate(_text_list):
-                        audio = audio_list[i] if i < len(audio_list) else None
-                        gr.Audio(
-                            key=f"audio-{i}",
-                            value=audio,
-                            label=text,
-                            interactive=False,
-                        )
-
+            @gr.render(inputs=[autoplay_audio, autoplay_text])
+            def render_autoplay(_autoplay_audio, _autoplay_text) -> None:
+                gr.Audio(
+                    key='audio-autoplay',
+                    value=_autoplay_audio,
+                    label=_autoplay_text,
+                    interactive=False,
+                    autoplay=True,
+                )
             erase_history_btn = gr.Button(
                 "🗑️ 履歴を消去",
             )
+            @gr.render(inputs=[text_list, audio_outputs])
+            def render_audio_outputs(_text_list, audio_list) -> None:
+                for i, text in enumerate(_text_list):
+                    audio = audio_list[i] if i < len(audio_list) else None
+                    gr.Audio(
+                        key=f"audio-{i}",
+                        value=audio,
+                        label=text,
+                        interactive=False,
+                    )
 
     refresh_voice_list_btn.click(
         fn=_voice_list_dropdown,
