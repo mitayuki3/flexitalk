@@ -264,15 +264,13 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 with gr.Column():
                     for i, text in enumerate(_text_list):
                         audio = audio_list[i] if i < len(audio_list) else None
-                        if audio is None:
-                            gr.Markdown(f"**合成中:** {text}")
-                        else:
-                            gr.Audio(
-                                key=f"audio-{i}",
-                                value=audio,
-                                label=text,
-                                interactive=False,
-                            )
+                        gr.Audio(
+                            key=f"audio-{i}",
+                            value=audio,
+                            label=text,
+                            interactive=False,
+                            autoplay=(audio is not None and audio == autoplay_path),
+                        )
 
             erase_history_btn = gr.Button(
                 "🗑️ 履歴を消去",
