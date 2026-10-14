@@ -42,6 +42,9 @@ AUDIO_BITRATE = int(os.environ.get("FLEXITALK_AUDIO_BITRATE", "192000"))
 
 # チェックポイントパスをキャッシュ（毎回ダウンロードしない）
 _CHECKPOINT_PATH: str | None = None
+_MODEL_STATUS_LOCK = threading.Lock()
+_MODEL_STATUS = "⏳ モデルを読み込み中..."
+_MODEL_LOAD_COMPLETE = threading.Event()
 
 # 拡張子のドットを削除
 EXTENSION_CHOICES = [ext.lstrip(".") for ext in VOICE_EXTENSIONS]
@@ -68,6 +71,28 @@ def _parse_seed(seed: str | int | None) -> int | None:
         return int(str(seed).strip())
     except (TypeError, ValueError):
         return None
+
+
+def _set_model_status(status: str) -> None:
+    global _MODEL_STATUS
+    with _MODEL_STATUS_LOCK:
+        _MODEL_STATUS = status
+
+
+def _get_model_status() -> str:
+    with _MODEL_STATUS_LOCK:
+        return _MODEL_STATUS
+
+
+def _stream_model_status():
+    status = _get_model_status()
+    yield status
+
+    if not _MODEL_LOAD_COMPLETE.is_set():
+        _MODEL_LOAD_COMPLETE.wait()
+        final_status = _get_model_status()
+        if final_status != status:
+            yield final_status
 
 
 def synthesize_text_lines(
@@ -207,6 +232,18 @@ with gr.Blocks(title="FlexiTalk") as demo:
     autoplay_text = gr.State("")
     with gr.Row():
         with gr.Column(scale=1):
+            model_status = gr.Textbox(
+                label="モデル状態",
+                value=_get_model_status(),
+                interactive=False,
+                max_lines=2,
+            )
+            demo.load(
+                fn=_stream_model_status,
+                inputs=[],
+                outputs=[model_status],
+                show_progress="hidden",
+            )
             text_input = gr.Textbox(
                 label="テキスト入力",
                 placeholder="ここに読み上げたい日本語テキストを入力してください…",
@@ -349,17 +386,25 @@ with gr.Blocks(title="FlexiTalk") as demo:
 
 
 def load_model():
-    ckpt_path = _get_checkpoint_path()
-    key = RuntimeKey(
-        checkpoint=ckpt_path,
-        model_device=MODEL_DEVICE,
-        codec_device=CODEC_DEVICE,
-        model_precision=MODEL_PRECISION,
-        codec_precision=CODEC_PRECISION,
-    )
-    print(f"loading model {ckpt_path}...")
-    runtime, _ = get_cached_runtime(key)
-    print("model loaded")
+    _set_model_status("⏳ モデルを読み込み中...")
+    try:
+        ckpt_path = _get_checkpoint_path()
+        key = RuntimeKey(
+            checkpoint=ckpt_path,
+            model_device=MODEL_DEVICE,
+            codec_device=CODEC_DEVICE,
+            model_precision=MODEL_PRECISION,
+            codec_precision=CODEC_PRECISION,
+        )
+        print(f"loading model {ckpt_path}...")
+        get_cached_runtime(key)
+        print("model loaded")
+        _set_model_status("✅ モデル読込完了")
+    except Exception as exc:
+        print(f"model loading failed: {exc}", flush=True)
+        _set_model_status(f"❌ モデル読込失敗: {exc}")
+    finally:
+        _MODEL_LOAD_COMPLETE.set()
 
 
 def main() -> None:
