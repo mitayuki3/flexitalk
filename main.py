@@ -32,6 +32,12 @@ from voice_files import (
 # ── 設定 ──────────────────────────────────────────────
 HF_REPO_ID = os.environ.get("FLEXITALK_HF_REPO_ID", "Aratako/Irodori-TTS-v4-Large")
 HF_FILENAME = os.environ.get("FLEXITALK_HF_FILENAME", "model.safetensors")
+MODEL_CHOICES = [
+    ("4 Large", "Aratako/Irodori-TTS-v4-Large"),
+    ("4.1 Small", "Aratako/Irodori-TTS-v4.1-Small"),
+]
+if HF_REPO_ID not in {repo_id for _, repo_id in MODEL_CHOICES}:
+    MODEL_CHOICES.append((HF_REPO_ID, HF_REPO_ID))
 
 MODEL_DEVICE = default_runtime_device()
 CODEC_DEVICE = default_runtime_device()
@@ -45,7 +51,7 @@ AUDIO_BITRATE = int(os.environ.get("FLEXITALK_AUDIO_BITRATE", "192000"))
 _REFERENCE_LATENT_LOCK = threading.Lock()
 
 # チェックポイントパスをキャッシュ（毎回ダウンロードしない）
-_CHECKPOINT_PATH: str | None = None
+_CHECKPOINT_PATHS: dict[str, str] = {}
 _MODEL_STATUS_LOCK = threading.Lock()
 _MODEL_STATUS = "⏳ モデルを読み込み中..."
 _MODEL_LOAD_COMPLETE = threading.Event()
@@ -54,14 +60,13 @@ _MODEL_LOAD_COMPLETE = threading.Event()
 EXTENSION_CHOICES = [ext.lstrip(".") for ext in VOICE_EXTENSIONS]
 
 
-def _get_checkpoint_path() -> str:
-    global _CHECKPOINT_PATH
-    if _CHECKPOINT_PATH is None:
-        _CHECKPOINT_PATH = hf_hub_download(
-            repo_id=HF_REPO_ID,
+def _get_checkpoint_path(repo_id: str = HF_REPO_ID) -> str:
+    if repo_id not in _CHECKPOINT_PATHS:
+        _CHECKPOINT_PATHS[repo_id] = hf_hub_download(
+            repo_id=repo_id,
             filename=HF_FILENAME,
         )
-    return _CHECKPOINT_PATH
+    return _CHECKPOINT_PATHS[repo_id]
 
 
 def _extract_non_empty_lines(text: str) -> list[str]:
@@ -103,6 +108,7 @@ def synthesize_text_lines(
     text_list: list[str],
     audio_outputs: list[str],
     text: str,
+    model_repo_id: str,
     voice_name: str,
     use_last_audio: bool,
     last_audio_path: str,
@@ -138,6 +144,7 @@ def synthesize_text_lines(
             voice_name = last_audio_path
         audio = synthesize(
             lines[i],
+            model_repo_id,
             voice_name,
             num_steps,
             text_cfg_scale,
@@ -162,7 +169,7 @@ def _voice_list_dropdown() -> gr.Dropdown:
     )
 
 
-def prepare_reference_latent(voice_name: str) -> str:
+def prepare_reference_latent(voice_name: str, model_repo_id: str) -> str:
     """選択された参照音声の latent を永続キャッシュから取得する。"""
     if voice_name == NO_VOICE_OPTION:
         print("[reference-latent] no reference audio selected", flush=True)
@@ -172,7 +179,7 @@ def prepare_reference_latent(voice_name: str) -> str:
         print(f"[reference-latent] source audio not found: {path}", flush=True)
         return ""
 
-    ckpt_path = _get_checkpoint_path()
+    ckpt_path = _get_checkpoint_path(model_repo_id)
     key = RuntimeKey(
         checkpoint=ckpt_path,
         model_device=MODEL_DEVICE,
@@ -237,6 +244,7 @@ def prepare_reference_latent(voice_name: str) -> str:
 
 def synthesize(
     text: str,
+    model_repo_id: str,
     voice_name: str,
     num_steps: int = 20,
     text_cfg_scale: float = 3.0,
@@ -254,7 +262,7 @@ def synthesize(
     if not text.strip():
         raise gr.Error("テキストを入力してください。")
 
-    ckpt_path = _get_checkpoint_path()
+    ckpt_path = _get_checkpoint_path(model_repo_id)
     key = RuntimeKey(
         checkpoint=ckpt_path,
         model_device=MODEL_DEVICE,
@@ -320,6 +328,11 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 interactive=False,
                 max_lines=2,
             )
+            model_dropdown = gr.Dropdown(
+                label="モデル",
+                choices=MODEL_CHOICES,
+                value=HF_REPO_ID,
+            )
             demo.load(
                 fn=_stream_model_status,
                 inputs=[],
@@ -384,7 +397,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             )
             with gr.Accordion("情報", open=False):
                 gr.Markdown(
-                    f"- モデル: `{HF_REPO_ID}`\n"
+                    f"- 初期モデル: `{HF_REPO_ID}`\n"
                     f"- デバイス: `{MODEL_DEVICE}`\n"
                     f"- 精度: `{MODEL_PRECISION}`\n"
                 )
@@ -420,7 +433,13 @@ with gr.Blocks(title="FlexiTalk") as demo:
 
     voice_dropdown.change(
         fn=prepare_reference_latent,
-        inputs=[voice_dropdown],
+        inputs=[voice_dropdown, model_dropdown],
+        outputs=[ref_latent_state],
+        show_progress="minimal",
+    )
+    model_dropdown.change(
+        fn=prepare_reference_latent,
+        inputs=[voice_dropdown, model_dropdown],
         outputs=[ref_latent_state],
         show_progress="minimal",
     )
@@ -431,6 +450,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             text_list,
             audio_outputs,
             text_input,
+            model_dropdown,
             voice_dropdown,
             use_last_audio_checkbox,
             last_audio_path,
@@ -454,6 +474,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             text_list,
             audio_outputs,
             text_input,
+            model_dropdown,
             voice_dropdown,
             use_last_audio_checkbox,
             last_audio_path,
@@ -481,7 +502,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
 def load_model():
     _set_model_status("⏳ モデルを読み込み中...")
     try:
-        ckpt_path = _get_checkpoint_path()
+        ckpt_path = _get_checkpoint_path(HF_REPO_ID)
         key = RuntimeKey(
             checkpoint=ckpt_path,
             model_device=MODEL_DEVICE,
