@@ -30,14 +30,28 @@ from voice_files import (
 )
 
 # ── 設定 ──────────────────────────────────────────────
-HF_REPO_ID = os.environ.get("FLEXITALK_HF_REPO_ID", "Aratako/Irodori-TTS-v4-Large")
+HF_REPO_ID = os.environ.get("FLEXITALK_HF_REPO_ID", "Aratako/Irodori-TTS-v4.1-Small-MF")
 HF_FILENAME = os.environ.get("FLEXITALK_HF_FILENAME", "model.safetensors")
 MODEL_CHOICES = [
     ("4 Large", "Aratako/Irodori-TTS-v4-Large"),
     ("4.1 Small", "Aratako/Irodori-TTS-v4.1-Small"),
+    ("4.1 Small MF", "Aratako/Irodori-TTS-v4.1-Small-MF"),
 ]
+MEANFLOW_REPO_ID = "Aratako/Irodori-TTS-v4.1-Small-MF"
 if HF_REPO_ID not in {repo_id for _, repo_id in MODEL_CHOICES}:
     MODEL_CHOICES.append((HF_REPO_ID, HF_REPO_ID))
+
+
+def _is_meanflow_model(repo_id: str | None) -> bool:
+    return repo_id == MEANFLOW_REPO_ID
+
+
+def _show_rf_control(repo_id: str | None):
+    return gr.update(visible=not _is_meanflow_model(repo_id))
+
+
+def _show_meanflow_control(repo_id: str | None):
+    return gr.update(visible=_is_meanflow_model(repo_id))
 
 MODEL_DEVICE = default_runtime_device()
 CODEC_DEVICE = default_runtime_device()
@@ -104,7 +118,7 @@ def _stream_model_status():
             yield final_status
 
 
-def synthesize_text_lines(
+def _synthesize_text_lines(
     text_list: list[str],
     audio_outputs: list[str],
     text: str,
@@ -159,6 +173,58 @@ def synthesize_text_lines(
         autoplay_audio = audio
         autoplay_text = lines[i]
         yield [text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text]
+
+
+def synthesize_rf_text_lines(
+    text_list: list[str],
+    audio_outputs: list[str],
+    text: str,
+    model_repo_id: str,
+    voice_name: str,
+    use_last_audio: bool,
+    last_audio_path: str,
+    num_steps: int,
+    text_cfg_scale: float,
+    speaker_cfg_scale: float,
+    caption: str,
+    output_format: str,
+    autoplay_audio: str | None,
+    autoplay_text: str,
+    seed: str | int | None,
+    ref_latent_path: str,
+):
+    """Synthesize with RF sampling controls supplied by the UI."""
+    yield from _synthesize_text_lines(
+        text_list, audio_outputs, text, model_repo_id, voice_name,
+        use_last_audio, last_audio_path, num_steps, text_cfg_scale,
+        speaker_cfg_scale, caption, output_format, autoplay_audio,
+        autoplay_text, seed, ref_latent_path,
+    )
+
+
+def synthesize_meanflow_text_lines(
+    text_list: list[str],
+    audio_outputs: list[str],
+    text: str,
+    model_repo_id: str,
+    voice_name: str,
+    use_last_audio: bool,
+    last_audio_path: str,
+    num_steps: int,
+    caption: str = "",
+    output_format: str = "ogg",
+    autoplay_audio: str | None = "",
+    autoplay_text: str = "",
+    seed: str | int | None = None,
+    ref_latent_path: str = "",
+):
+    """Synthesize with MeanFlow steps and runtime CFG explicitly disabled."""
+    yield from _synthesize_text_lines(
+        text_list, audio_outputs, text, model_repo_id, voice_name,
+        use_last_audio, last_audio_path, num_steps, 0.0, 0.0,
+        caption, output_format, autoplay_audio, autoplay_text, seed,
+        ref_latent_path,
+    )
 
 
 def _voice_list_dropdown() -> gr.Dropdown:
@@ -356,11 +422,20 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 variant="secondary",
             )
             num_steps_slider = gr.Slider(
-                label="ステップ数",
+                label="Rectified Flow ステップ数",
                 minimum=1,
                 maximum=100,
                 value=20,
                 step=1,
+                visible=not _is_meanflow_model(HF_REPO_ID),
+            )
+            meanflow_num_steps_slider = gr.Slider(
+                label="MeanFlow ステップ数",
+                minimum=1,
+                maximum=100,
+                value=4,
+                step=1,
+                visible=_is_meanflow_model(HF_REPO_ID),
             )
             text_cfg_scale_slider = gr.Slider(
                 label="Text CFG Scale",
@@ -368,6 +443,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 maximum=10.0,
                 value=3.0,
                 step=1/4,
+                visible=not _is_meanflow_model(HF_REPO_ID),
             )
             caption_input = gr.Textbox(
                 label="Voice Design キャプション（任意）",
@@ -380,6 +456,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 maximum=10.0,
                 value=3.0,
                 step=1/4,
+                visible=not _is_meanflow_model(HF_REPO_ID),
             )
             seed_input = gr.Number(
                 label="Seed（任意）",
@@ -390,10 +467,17 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 choices=EXTENSION_CHOICES,
                 value="ogg",
             )
-            synthesize_btn = gr.Button(
-                "🔊 合成",
+            rf_synthesize_btn = gr.Button(
+                "🔊 合成 (Rectified Flow)",
                 variant="primary",
                 size="lg",
+                visible=not _is_meanflow_model(HF_REPO_ID),
+            )
+            meanflow_synthesize_btn = gr.Button(
+                "🔊 合成 (MeanFlow)",
+                variant="primary",
+                size="lg",
+                visible=_is_meanflow_model(HF_REPO_ID),
             )
             with gr.Accordion("情報", open=False):
                 gr.Markdown(
@@ -443,9 +527,29 @@ with gr.Blocks(title="FlexiTalk") as demo:
         outputs=[ref_latent_state],
         show_progress="minimal",
     )
+    for component in (
+        num_steps_slider,
+        text_cfg_scale_slider,
+        speaker_cfg_scale_slider,
+        rf_synthesize_btn,
+    ):
+        model_dropdown.change(
+            fn=_show_rf_control,
+            inputs=[model_dropdown],
+            outputs=[component],
+            show_progress="hidden",
+        )
 
-    synthesize_btn.click(
-        fn=synthesize_text_lines,
+    for component in (meanflow_num_steps_slider, meanflow_synthesize_btn):
+        model_dropdown.change(
+            fn=_show_meanflow_control,
+            inputs=[model_dropdown],
+            outputs=[component],
+            show_progress="hidden",
+        )
+
+    rf_synthesize_btn.click(
+        fn=synthesize_rf_text_lines,
         inputs=[
             text_list,
             audio_outputs,
@@ -467,9 +571,8 @@ with gr.Blocks(title="FlexiTalk") as demo:
         outputs=[text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text],
     )
 
-    # Enter キーでも合成実行
-    text_input.submit(
-        fn=synthesize_text_lines,
+    meanflow_synthesize_btn.click(
+        fn=synthesize_meanflow_text_lines,
         inputs=[
             text_list,
             audio_outputs,
@@ -478,9 +581,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             voice_dropdown,
             use_last_audio_checkbox,
             last_audio_path,
-            num_steps_slider,
-            text_cfg_scale_slider,
-            speaker_cfg_scale_slider,
+            meanflow_num_steps_slider,
             caption_input,
             output_format_radio,
             autoplay_audio,
