@@ -3,6 +3,8 @@ Irodori-TTS ベースモデルを使用した Gradio GUI
 """
 
 import os
+import hashlib
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +21,7 @@ from irodori_tts.inference_runtime import (
     get_cached_runtime,
     default_runtime_device,
 )
+from irodori_tts.inference_runtime import _load_audio
 from voice_files import (
     NO_VOICE_OPTION,
     VOICE_EXTENSIONS,
@@ -39,6 +42,7 @@ OUT_DIR = Path(os.environ.get("FLEXITALK_OUTPUT_DIR", "outputs"))
 VOICES_DIR = Path(os.environ.get("FLEXITALK_VOICES_DIR", "voices"))
 MAX_AUDIO_OUTPUTS = int(os.environ.get("FLEXITALK_MAX_AUDIO_OUTPUTS", 20))
 AUDIO_BITRATE = int(os.environ.get("FLEXITALK_AUDIO_BITRATE", "192000"))
+_REFERENCE_LATENT_LOCK = threading.Lock()
 
 # チェックポイントパスをキャッシュ（毎回ダウンロードしない）
 _CHECKPOINT_PATH: str | None = None
@@ -110,6 +114,7 @@ def synthesize_text_lines(
     autoplay_audio: str | None = "",
     autoplay_text: str = "",
     seed: str | int | None = None,
+    ref_latent_path: str = "",
 ):
     """テキストを行ごとに分割して合成し、生成された音声ファイルのパスをリストに追加して返すジェネレーター
 
@@ -140,6 +145,7 @@ def synthesize_text_lines(
             caption,
             output_format,
             seed,
+            ref_latent_path if not (use_last_audio and last_audio_path) else None,
         )
         audio_outputs.append(audio)
         last_audio_path = audio
@@ -150,10 +156,83 @@ def synthesize_text_lines(
 
 def _voice_list_dropdown() -> gr.Dropdown:
     return gr.Dropdown(
-        label="リファレンスボイス名",
+        label="参照音声",
         choices=get_voice_file_choices(VOICES_DIR),
         value=NO_VOICE_OPTION,
     )
+
+
+def prepare_reference_latent(voice_name: str) -> str:
+    """選択された参照音声の latent を永続キャッシュから取得する。"""
+    if voice_name == NO_VOICE_OPTION:
+        print("[reference-latent] no reference audio selected", flush=True)
+        return ""
+    path = VOICES_DIR / voice_name
+    if not path.is_file():
+        print(f"[reference-latent] source audio not found: {path}", flush=True)
+        return ""
+
+    ckpt_path = _get_checkpoint_path()
+    key = RuntimeKey(
+        checkpoint=ckpt_path,
+        model_device=MODEL_DEVICE,
+        codec_device=CODEC_DEVICE,
+        model_precision=MODEL_PRECISION,
+        codec_precision=CODEC_PRECISION,
+    )
+    source_hash = hashlib.sha256()
+    with path.open("rb") as source_file:
+        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+            source_hash.update(chunk)
+    cache_identity = (
+        source_hash.hexdigest(),
+        key.checkpoint,
+        key.model_device,
+        key.codec_repo,
+        key.codec_device,
+        key.model_precision,
+        key.codec_precision,
+        str(key.codec_deterministic_encode),
+        str(key.codec_deterministic_decode),
+    )
+    cache_digest = hashlib.sha256("\0".join(cache_identity).encode("utf-8")).hexdigest()
+    cache_dir = OUT_DIR / "reference_latents"
+    latent_path = cache_dir / f"{cache_digest}.pt"
+
+    with _REFERENCE_LATENT_LOCK:
+        if latent_path.is_file():
+            print(
+                f"[reference-latent] cache hit: {path} -> {latent_path}",
+                flush=True,
+            )
+            return str(latent_path)
+
+        print(f"[reference-latent] cache miss; encoding: {path}", flush=True)
+        runtime, _ = get_cached_runtime(key)
+        wav, sample_rate = _load_audio(str(path))
+        max_samples = int(30.0 * sample_rate)
+        if wav.shape[1] > max_samples:
+            wav = wav[:, :max_samples]
+        latent = runtime.codec.encode_waveform(
+            wav.unsqueeze(0), sample_rate=int(sample_rate), normalize_db=-16.0, ensure_max=True
+        ).cpu()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        temp_fd, temp_name = tempfile.mkstemp(
+            prefix=f"{cache_digest}.", suffix=".tmp", dir=cache_dir
+        )
+        os.close(temp_fd)
+        temp_path = Path(temp_name)
+        try:
+            torch.save(latent, temp_path)
+            temp_path.replace(latent_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        print(
+            f"[reference-latent] generated: {latent_path} "
+            f"shape={tuple(latent.shape)} dtype={latent.dtype}",
+            flush=True,
+        )
+        return str(latent_path)
 
 
 def synthesize(
@@ -165,6 +244,7 @@ def synthesize(
     caption: str = "",
     output_format: str = "ogg",
     seed: str | int | None = None,
+    ref_latent_path: str | None = None,
 ) -> str:
     """テキストとボイス名を受け取り、指定された形式の音声ファイルのパスを返す。
 
@@ -190,10 +270,12 @@ def synthesize(
         if candidate_path.exists() and candidate_path.is_file():
             ref_wav = str(candidate_path)
 
+    use_cached_latent = bool(ref_latent_path and Path(ref_latent_path).is_file() and ref_wav)
     req = SamplingRequest(
         text=text.strip(),
         caption=caption.strip() or None,
-        ref_wav=ref_wav,
+        ref_wav=None if use_cached_latent else ref_wav,
+        ref_latent=ref_latent_path if use_cached_latent else None,
         no_ref=voice_name == NO_VOICE_OPTION,
         num_steps=num_steps,
         cfg_scale_text=text_cfg_scale,
@@ -247,11 +329,13 @@ with gr.Blocks(title="FlexiTalk") as demo:
             text_input = gr.Textbox(
                 label="テキスト入力",
                 placeholder="ここに読み上げたい日本語テキストを入力してください…",
+                value="こんにちは、私はAIです。これは音声合成のテストです。",
                 lines=5,
             )
             voice_dropdown = _voice_list_dropdown()
+            ref_latent_state = gr.State("")
             use_last_audio_checkbox = gr.Checkbox(
-                label="最後に合成した音声をリファレンスにする",
+                label="最後に合成した音声を参照音声にする",
                 value=False,
             )
             refresh_voice_list_btn = gr.Button(
@@ -334,6 +418,13 @@ with gr.Blocks(title="FlexiTalk") as demo:
         outputs=[voice_dropdown],
     )
 
+    voice_dropdown.change(
+        fn=prepare_reference_latent,
+        inputs=[voice_dropdown],
+        outputs=[ref_latent_state],
+        show_progress="minimal",
+    )
+
     synthesize_btn.click(
         fn=synthesize_text_lines,
         inputs=[
@@ -351,6 +442,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             autoplay_audio,
             autoplay_text,
             seed_input,
+            ref_latent_state,
         ],
         outputs=[text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text],
     )
@@ -373,6 +465,7 @@ with gr.Blocks(title="FlexiTalk") as demo:
             autoplay_audio,
             autoplay_text,
             seed_input,
+            ref_latent_state,
         ],
         outputs=[text_list, audio_outputs, last_audio_path, autoplay_audio, autoplay_text],
     )
