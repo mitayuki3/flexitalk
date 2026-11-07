@@ -63,6 +63,7 @@ VOICES_DIR = Path(os.environ.get("FLEXITALK_VOICES_DIR", "voices"))
 MAX_AUDIO_OUTPUTS = int(os.environ.get("FLEXITALK_MAX_AUDIO_OUTPUTS", 20))
 AUDIO_BITRATE = int(os.environ.get("FLEXITALK_AUDIO_BITRATE", "192000"))
 _REFERENCE_LATENT_LOCK = threading.Lock()
+MAX_REFERENCE_VOICE_FILES = 20
 
 # チェックポイントパスをキャッシュ（毎回ダウンロードしない）
 _CHECKPOINT_PATHS: dict[str, str] = {}
@@ -134,7 +135,7 @@ def _synthesize_text_lines(
     autoplay_audio: str | None = "",
     autoplay_text: str = "",
     seed: str | int | None = None,
-    ref_latent_path: str = "",
+    ref_latent_paths: list[str] | None = None,
 ):
     """テキストを行ごとに分割して合成し、生成された音声ファイルのパスをリストに追加して返すジェネレーター
 
@@ -166,7 +167,7 @@ def _synthesize_text_lines(
             caption,
             output_format,
             seed,
-            ref_latent_path if not (use_last_audio and last_audio_path) else None,
+            ref_latent_paths if not (use_last_audio and last_audio_path) else None,
         )
         audio_outputs.append(audio)
         last_audio_path = audio
@@ -191,14 +192,14 @@ def synthesize_rf_text_lines(
     autoplay_audio: str | None,
     autoplay_text: str,
     seed: str | int | None,
-    ref_latent_path: str,
+    ref_latent_paths: list[str],
 ):
     """Synthesize with RF sampling controls supplied by the UI."""
     yield from _synthesize_text_lines(
         text_list, audio_outputs, text, model_repo_id, voice_name,
         use_last_audio, last_audio_path, num_steps, text_cfg_scale,
         speaker_cfg_scale, caption, output_format, autoplay_audio,
-        autoplay_text, seed, ref_latent_path,
+        autoplay_text, seed, ref_latent_paths,
     )
 
 
@@ -216,14 +217,14 @@ def synthesize_meanflow_text_lines(
     autoplay_audio: str | None = "",
     autoplay_text: str = "",
     seed: str | int | None = None,
-    ref_latent_path: str = "",
+    ref_latent_paths: list[str] | None = None,
 ):
     """Synthesize with MeanFlow steps and runtime CFG explicitly disabled."""
     yield from _synthesize_text_lines(
         text_list, audio_outputs, text, model_repo_id, voice_name,
         use_last_audio, last_audio_path, num_steps, 0.0, 0.0,
         caption, output_format, autoplay_audio, autoplay_text, seed,
-        ref_latent_path,
+        ref_latent_paths,
     )
 
 
@@ -235,15 +236,39 @@ def _voice_list_dropdown() -> gr.Dropdown:
     )
 
 
-def prepare_reference_latent(voice_name: str, model_repo_id: str) -> str:
-    """選択された参照音声の latent を永続キャッシュから取得する。"""
-    if voice_name == NO_VOICE_OPTION:
+def _refresh_voice_choices():
+    return gr.update(choices=get_voice_file_choices(VOICES_DIR))
+
+
+def _add_reference_voice(file_count: int) -> int:
+    current_count = max(0, int(file_count or 0))
+    if current_count >= MAX_REFERENCE_VOICE_FILES - 1:
+        raise gr.Error(f"参照音声は最大 {MAX_REFERENCE_VOICE_FILES} ファイルまでです。")
+    return current_count + 1
+
+
+def _reference_voice_visibility(index: int):
+    def update_visibility(file_count: int):
+        return gr.update(visible=index <= max(0, int(file_count or 0)))
+
+    return update_visibility
+
+
+def prepare_reference_latent(
+    voice_name: str,
+    model_repo_id: str,
+    *additional_voice_names: str | None,
+) -> list[str]:
+    """参照音声を個別に encode し、クリップごとの永続キャッシュを返す。"""
+    selected_voices = [voice_name, *additional_voice_names]
+    source_paths = [
+        VOICES_DIR / selected
+        for selected in selected_voices
+        if selected and selected != NO_VOICE_OPTION and (VOICES_DIR / selected).is_file()
+    ]
+    if not source_paths:
         print("[reference-latent] no reference audio selected", flush=True)
-        return ""
-    path = VOICES_DIR / voice_name
-    if not path.is_file():
-        print(f"[reference-latent] source audio not found: {path}", flush=True)
-        return ""
+        return []
 
     ckpt_path = _get_checkpoint_path(model_repo_id)
     key = RuntimeKey(
@@ -253,59 +278,61 @@ def prepare_reference_latent(voice_name: str, model_repo_id: str) -> str:
         model_precision=MODEL_PRECISION,
         codec_precision=CODEC_PRECISION,
     )
-    source_hash = hashlib.sha256()
-    with path.open("rb") as source_file:
-        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-            source_hash.update(chunk)
-    cache_identity = (
-        source_hash.hexdigest(),
-        key.checkpoint,
-        key.model_device,
-        key.codec_repo,
-        key.codec_device,
-        key.model_precision,
-        key.codec_precision,
-        str(key.codec_deterministic_encode),
-        str(key.codec_deterministic_decode),
-    )
-    cache_digest = hashlib.sha256("\0".join(cache_identity).encode("utf-8")).hexdigest()
     cache_dir = OUT_DIR / "reference_latents"
-    latent_path = cache_dir / f"{cache_digest}.pt"
-
+    latent_paths = []
     with _REFERENCE_LATENT_LOCK:
-        if latent_path.is_file():
+        runtime = None
+        for path in source_paths:
+            source_hash = hashlib.sha256()
+            with path.open("rb") as source_file:
+                for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+                    source_hash.update(chunk)
+            cache_identity = (
+                source_hash.hexdigest(),
+                key.checkpoint,
+                key.model_device,
+                key.codec_repo,
+                key.codec_device,
+                key.model_precision,
+                key.codec_precision,
+                str(key.codec_deterministic_encode),
+                str(key.codec_deterministic_decode),
+            )
+            cache_digest = hashlib.sha256("\0".join(cache_identity).encode("utf-8")).hexdigest()
+            latent_path = cache_dir / f"{cache_digest}.pt"
+            if latent_path.is_file():
+                print(f"[reference-latent] cache hit: {path} -> {latent_path}", flush=True)
+                latent_paths.append(str(latent_path))
+                continue
+
+            print(f"[reference-latent] cache miss; encoding: {path}", flush=True)
+            if runtime is None:
+                runtime, _ = get_cached_runtime(key)
+            wav, sample_rate = _load_audio(str(path))
+            latent = runtime.codec.encode_waveform(
+                wav.unsqueeze(0),
+                sample_rate=int(sample_rate),
+                normalize_db=-16.0,
+                ensure_max=True,
+            ).cpu()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            temp_fd, temp_name = tempfile.mkstemp(
+                prefix=f"{cache_digest}.", suffix=".tmp", dir=cache_dir
+            )
+            os.close(temp_fd)
+            temp_path = Path(temp_name)
+            try:
+                torch.save(latent, temp_path)
+                temp_path.replace(latent_path)
+            finally:
+                temp_path.unlink(missing_ok=True)
             print(
-                f"[reference-latent] cache hit: {path} -> {latent_path}",
+                f"[reference-latent] generated: {latent_path} "
+                f"shape={tuple(latent.shape)} dtype={latent.dtype}",
                 flush=True,
             )
-            return str(latent_path)
-
-        print(f"[reference-latent] cache miss; encoding: {path}", flush=True)
-        runtime, _ = get_cached_runtime(key)
-        wav, sample_rate = _load_audio(str(path))
-        max_samples = int(30.0 * sample_rate)
-        if wav.shape[1] > max_samples:
-            wav = wav[:, :max_samples]
-        latent = runtime.codec.encode_waveform(
-            wav.unsqueeze(0), sample_rate=int(sample_rate), normalize_db=-16.0, ensure_max=True
-        ).cpu()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        temp_fd, temp_name = tempfile.mkstemp(
-            prefix=f"{cache_digest}.", suffix=".tmp", dir=cache_dir
-        )
-        os.close(temp_fd)
-        temp_path = Path(temp_name)
-        try:
-            torch.save(latent, temp_path)
-            temp_path.replace(latent_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
-        print(
-            f"[reference-latent] generated: {latent_path} "
-            f"shape={tuple(latent.shape)} dtype={latent.dtype}",
-            flush=True,
-        )
-        return str(latent_path)
+            latent_paths.append(str(latent_path))
+    return latent_paths
 
 
 def synthesize(
@@ -318,7 +345,7 @@ def synthesize(
     caption: str = "",
     output_format: str = "ogg",
     seed: str | int | None = None,
-    ref_latent_path: str | None = None,
+    ref_latent_paths: list[str] | None = None,
 ) -> str:
     """テキストとボイス名を受け取り、指定された形式の音声ファイルのパスを返す。
 
@@ -344,13 +371,16 @@ def synthesize(
         if candidate_path.exists() and candidate_path.is_file():
             ref_wav = str(candidate_path)
 
-    use_cached_latent = bool(ref_latent_path and Path(ref_latent_path).is_file() and ref_wav)
+    cached_latents = [
+        path for path in (ref_latent_paths or []) if path and Path(path).is_file()
+    ]
+    use_cached_latent = bool(cached_latents)
     req = SamplingRequest(
         text=text.strip(),
         caption=caption.strip() or None,
         ref_wav=None if use_cached_latent else ref_wav,
-        ref_latent=ref_latent_path if use_cached_latent else None,
-        no_ref=voice_name == NO_VOICE_OPTION,
+        ref_latents=cached_latents if use_cached_latent else None,
+        no_ref=voice_name == NO_VOICE_OPTION and not use_cached_latent,
         num_steps=num_steps,
         cfg_scale_text=text_cfg_scale,
         cfg_scale_speaker=speaker_cfg_scale,
@@ -412,7 +442,45 @@ with gr.Blocks(title="FlexiTalk") as demo:
                 lines=5,
             )
             voice_dropdown = _voice_list_dropdown()
-            ref_latent_state = gr.State("")
+            ref_latent_state = gr.State([])
+            reference_file_count = gr.State(0)
+            with gr.Row():
+                add_reference_file_btn = gr.Button("参照音声ファイルを追加", variant="secondary")
+                gr.Markdown("ファイル一覧から選択し、表示順に個別 encode してから連結します。")
+            additional_voice_dropdowns = [
+                gr.Dropdown(
+                    label=f"参照音声 {index + 2}",
+                    choices=get_voice_file_choices(VOICES_DIR),
+                    value=NO_VOICE_OPTION,
+                    visible=False,
+                    key=f"reference-voice-{index}",
+                )
+                for index in range(MAX_REFERENCE_VOICE_FILES - 1)
+            ]
+            reference_inputs = [voice_dropdown, model_dropdown, *additional_voice_dropdowns]
+
+            for component in [voice_dropdown, model_dropdown, *additional_voice_dropdowns]:
+                component.change(
+                    fn=prepare_reference_latent,
+                    inputs=reference_inputs,
+                    outputs=[ref_latent_state],
+                    show_progress="minimal",
+                )
+
+            for index, component in enumerate(additional_voice_dropdowns):
+                add_reference_file_btn.click(
+                    fn=_reference_voice_visibility(index),
+                    inputs=[reference_file_count],
+                    outputs=[component],
+                    show_progress="hidden",
+                )
+
+            add_reference_file_btn.click(
+                fn=_add_reference_voice,
+                inputs=[reference_file_count],
+                outputs=[reference_file_count],
+                show_progress="hidden",
+            )
             use_last_audio_checkbox = gr.Checkbox(
                 label="最後に合成した音声を参照音声にする",
                 value=False,
@@ -509,24 +577,14 @@ with gr.Blocks(title="FlexiTalk") as demo:
                         interactive=False,
                     )
 
-    refresh_voice_list_btn.click(
-        fn=_voice_list_dropdown,
-        inputs=[],
-        outputs=[voice_dropdown],
-    )
+    for component in [voice_dropdown, *additional_voice_dropdowns]:
+        refresh_voice_list_btn.click(
+            fn=_refresh_voice_choices,
+            inputs=[],
+            outputs=[component],
+            show_progress="hidden",
+        )
 
-    voice_dropdown.change(
-        fn=prepare_reference_latent,
-        inputs=[voice_dropdown, model_dropdown],
-        outputs=[ref_latent_state],
-        show_progress="minimal",
-    )
-    model_dropdown.change(
-        fn=prepare_reference_latent,
-        inputs=[voice_dropdown, model_dropdown],
-        outputs=[ref_latent_state],
-        show_progress="minimal",
-    )
     for component in (
         num_steps_slider,
         text_cfg_scale_slider,
